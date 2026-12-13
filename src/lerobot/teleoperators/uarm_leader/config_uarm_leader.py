@@ -32,10 +32,10 @@ class UArmLeaderConfig(TeleoperatorConfig):
     reply_timeout_s: float = 0.015
 
     # Direction of each U-Arm joint relative to the Piper joint of the same index.
-    sign: list[float] = field(default_factory=lambda: [1.0, 1.0, 1.0, 1.0, -1.0, -1.0])
+    sign: list[float] = field(default_factory=lambda: [1.0, 1.0, 1.0, 1.0, -1.0, 1.0])
     # How far each Piper joint moves per U-Arm degree, relative to the pose they are aligned in. Lower it
     # for a pitch joint whose range on the U-Arm does not cover the one the Piper needs.
-    joint_scale: list[float] = field(default_factory=lambda: [1.0, 1.0, 0.5, 1.0, 1.0, 1.0])
+    joint_scale: list[float] = field(default_factory=lambda: [1.0, 1.0, 0.75, 1.0, 1.0, 1.0])
     # Smoothing of the joint positions: alpha * new + (1 - alpha) * previous. The smaller, the smoother and
     # the more it lags. None or 1.0 turns it off. The gripper is never smoothed.
     ema_alpha: float | None = 0.3
