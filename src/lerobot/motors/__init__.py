@@ -27,6 +27,9 @@ from .motors_bus import (
     SerialMotorsBus,
 )
 
+# NOTE: PiperMotorsBus is intentionally NOT re-exported here: it needs the optional `piper-control` package,
+# which no lerobot extra installs. Import it from ``lerobot.motors.piper.piper``.
+
 # TODO: rename the homonymic MotorState classes so the exported name is unambiguous:
 # motors.damiao.damiao.MotorState (exported), motors.robstride.robstride.MotorState,
 # robots.unitree_g1.unitree_g1.MotorState, robots.unitree_g1.unitree_sdk2_socket.LowStateMsg.MotorState.

@@ -148,6 +148,7 @@ _serial_available = is_package_available("pyserial", import_name="serial")
 _deepdiff_available = is_package_available("deepdiff")
 _rustypot_available = is_package_available("rustypot")
 _can_available = is_package_available("python-can", "can")
+_piper_control_available = is_package_available("piper-control", import_name="piper_control")
 _motorbridge_available = is_package_available("motorbridge")
 _motorbridge_smart_servo_available = is_package_available(
     "motorbridge-smart-servo", import_name="motorbridge_smart_servo"

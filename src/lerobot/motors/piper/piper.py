@@ -1,77 +1,253 @@
+#!/usr/bin/env python
+
+# Copyright 2026 The HuggingFace Inc. team. All rights reserved.
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+"""Motor bus for the AgileX Piper arm, built on ``piper_control`` (CAN).
+
+``piper_control`` and ``piper-sdk`` are optional and not part of any lerobot extra: install the
+Reimagine-Robotics builds from git (see ``_INSTALL_HINT``).
+
+Typical use, which is what ``lerobot-record`` drives through the follower::
+
+    bus.connect()  # find the CAN port, enable the arm and the gripper
+    bus.go_home()  # blocking, speed-limited move to ``init_position``
+    bus.write([...])  # 6 joints (rad) + gripper (m), once per control frame
+    bus.disconnect()  # park at ``safe_position``, then disable the arm and the gripper
+"""
+
+from __future__ import annotations
+
+import logging
+import math
+import threading
 import time
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass
+from typing import TYPE_CHECKING
 
-from piper_control import piper_connect, piper_control, piper_init, piper_interface
+from lerobot.utils.decorators import check_if_already_connected, check_if_not_connected
+from lerobot.utils.errors import DeviceNotConnectedError
+from lerobot.utils.import_utils import _piper_control_available
 
-# builtin_control_move
-MOVE_TIMEOUT_SECONDS = 12.0
-MOVE_THRESHOLD = 0.01
+if TYPE_CHECKING or _piper_control_available:
+    from piper_control import piper_connect, piper_control, piper_init, piper_interface
 
-# 6 joints, rad
-INIT_JOINT_POSITION = [0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
-# safe position before disable, rad
-SAFE_DISABLE_POSITION = [0.0, 0.0, 0.0, 0.02, 0.5, 0.0]
+logger = logging.getLogger(__name__)
 
-INIT_GRIPPER_POSITION = 0.0
-# gripper effort range: [0, 2]
-GRIPPER_EFFORT_NOW = 0.5
+NUM_JOINTS = 6
 
-# builtin position controller speed (0-100)
-JOINT_SAFE_SPEED = 10
+# `piper-control` pulls `piper-sdk` from PyPI unless told otherwise, so install both from git.
+_INSTALL_HINT = (
+    "uv pip install "
+    '"piper-sdk @ git+https://github.com/Reimagine-Robotics/piper_sdk.git" '
+    '"piper-control @ git+https://github.com/Reimagine-Robotics/piper_control.git"'
+)
+
+
+def _require_piper_control() -> None:
+    if not _piper_control_available:
+        raise ImportError(
+            "'piper-control' is required to drive a Piper arm but is not installed. "
+            f"Install it with: {_INSTALL_HINT}"
+        )
 
 
 # To auto-activate CAN on USB plug, run piper-generate-udev-rule at repo root:
 # sudo ./piper-generate-udev-rule -i can0 -b 1000000
 # from: https://github.com/Reimagine-Robotics/piper_control/blob/main/scripts/piper-generate-udev-rule
-def connect_can():
-    """Find and activate Piper CAN ports.
+def connect_can() -> list[str]:
+    """Find and activate the Piper CAN ports.
 
     Returns:
-        list[str]: active CAN port names (e.g. ["can0"])
+        The active CAN port names, e.g. ``["can0"]``.
 
     Raises:
-        ValueError: if no active CAN ports found
+        ValueError: if no CAN port is active.
     """
+    _require_piper_control()
     ports = piper_connect.find_ports()
-    print(f"Piper ports: {ports}")
+    logger.info("Piper CAN ports found: %s", ports)
 
     piper_connect.activate(ports)
-    ports = piper_connect.active_ports()
+    active = piper_connect.active_ports()
+    if not active:
+        raise ValueError("No active CAN port found. Make sure the Piper is connected and powered on.")
+    return list(active)
 
-    if not ports:
-        raise ValueError("No ports found. Make sure the Piper is connected and turned on.")
 
-    return ports
+class MotionSignal:
+    """Process-wide notice that the Piper is doing, or has just done, a blocking move.
+
+    A blocking move (homing, parking) drives the arm with the built-in controller, so whatever a leader
+    device was aligned to is stale afterwards. ``lerobot-record`` builds the follower and the leader
+    independently and never links them, so this module-level object is how the leader finds out. It assumes
+    one Piper per process.
+    """
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._moving = False
+        self._epoch = 0
+
+    @property
+    def moving(self) -> bool:
+        """Whether a blocking move is running."""
+        return self._moving
+
+    @property
+    def epoch(self) -> int:
+        """How many blocking moves have finished so far; a leader aligned at epoch N is stale at N + 1."""
+        return self._epoch
+
+    def begin(self) -> None:
+        with self._lock:
+            self._moving = True
+
+    def end(self) -> None:
+        with self._lock:
+            self._moving = False
+            self._epoch += 1
+
+
+PIPER_MOTION = MotionSignal()
 
 
 @dataclass
 class PiperMotorsBusConfig:
+    # name -> (index, model). The first six entries are the joints in order, the last is the gripper.
     motors: dict[str, tuple[int, str]]
     # CAN port name. None = auto-discover in connect().
     port: str | None = None
+    # Joint positions (rad) that `go_home()` moves to, and that the arm parks at before it is disabled.
+    init_position: tuple[float, ...] = (-1.5708, 0.0, 0.0, 0.0, 0.0, 0.0)
+    safe_position: tuple[float, ...] = (-1.5708, 0.0, 0.0, 0.02, 0.5, 0.0)
+    # Built-in controller speed (% of max) for homing and parking.
+    reset_speed: int = 10
+    # Arm speed (% of max) while following per-frame position commands.
+    follow_speed: int = 80
+    # A blocking move is done once every joint is within `move_threshold` rad of its target.
+    move_threshold: float = 0.01
+    move_timeout_s: float = 12.0
+    # Wait between reaching the safe position and disabling the arm.
+    disable_settle_s: float = 1.0
+    # Gripper force (N·m) used by every gripper command.
+    gripper_effort: float = 1.0
+    # The gripper is commanded by a background thread at this rate, moving at most
+    # `max_gripper_speed` m/s towards the last target. A single large target per control frame makes the
+    # gripper ignore most commands and lurch now and then; a stream of tiny steps follows smoothly.
+    gripper_stream_hz: float = 200.0
+    max_gripper_speed: float = 0.15
+
+    def __post_init__(self) -> None:
+        if len(self.motors) != NUM_JOINTS + 1:
+            raise ValueError(f"Expected {NUM_JOINTS} joints and a gripper, got {len(self.motors)} motors.")
+        for name in ("init_position", "safe_position"):
+            if len(getattr(self, name)) != NUM_JOINTS:
+                raise ValueError(f"`{name}` must have {NUM_JOINTS} joint positions.")
+
+
+class _GripperStreamer:
+    """Streams gripper commands from a background thread.
+
+    The control loop only updates the *target* with :meth:`set_target`. The thread moves the commanded
+    value towards it at no more than ``max_speed`` m/s and sends a command whenever the value changed.
+
+    It shares ``lock`` with the control loop: both send on the same CAN bus. If the thread dies, the next
+    :meth:`set_target` raises, so a dead gripper does not go unnoticed.
+    """
+
+    def __init__(
+        self,
+        arm: piper_interface.PiperInterface,
+        lock: threading.Lock,
+        effort: float,
+        max_speed: float,
+        hz: float,
+    ) -> None:
+        self._arm = arm
+        self._lock = lock
+        self._effort = effort
+        self._period = 1.0 / hz
+        self._step = max_speed * self._period  # farthest the commanded value moves per tick
+        self._target: float | None = None
+        self._cur = float(arm.get_gripper_state()[0])  # start from the measured position
+        self._error: Exception | None = None
+        self._stop = threading.Event()
+        self._thread = threading.Thread(target=self._run, name="piper-gripper-stream", daemon=True)
+        self._thread.start()
+
+    def set_target(self, position: float) -> None:
+        if self._error is not None:
+            raise RuntimeError("The Piper gripper streaming thread stopped.") from self._error
+        self._target = position
+
+    def _run(self) -> None:
+        next_tick = time.perf_counter()
+        try:
+            while not self._stop.is_set():
+                target = self._target
+                if target is not None:
+                    new = self._cur + min(max(target - self._cur, -self._step), self._step)
+                    if abs(new - self._cur) > 1e-9:  # nothing to send once the target is reached
+                        self._cur = new
+                        with self._lock:
+                            self._arm.command_gripper(position=new, effort=self._effort)
+                next_tick += self._period
+                remaining = next_tick - time.perf_counter()
+                if remaining > 0:
+                    self._stop.wait(remaining)
+                else:
+                    next_tick = time.perf_counter()  # fell behind: re-sync instead of catching up
+        except Exception as e:  # a thread's exception would otherwise vanish; surface it in set_target
+            self._error = e
+            logger.exception("Piper gripper streaming thread died")
+
+    def stop(self) -> None:
+        self._stop.set()
+        self._thread.join(timeout=1.0)
 
 
 class PiperMotorsBus:
-    """Piper motor bus based on piper_control.
+    """Piper arm (6 joints + gripper) over CAN, based on ``piper_control``.
 
-    PiperInterface is lazily created in connect() to avoid triggering
-    CAN discovery on import or Config instantiation.
+    The ``PiperInterface`` is created in :meth:`connect`, so building a bus or its config neither opens
+    nor discovers any CAN port.
+
+    Joint and gripper values are in rad and m. ``piper_control`` clips joint commands to the arm's joint
+    limits and the gripper to its stroke.
     """
 
     def __init__(self, config: PiperMotorsBusConfig) -> None:
+        _require_piper_control()
+        self.config = config
         self.motors = config.motors
-        self._config_port = config.port
-        self.robot: piper_interface.PiperInterface | None = None
+        self.arm: piper_interface.PiperInterface | None = None
         self._is_connected = False
-        self._is_calibrated = False
+        # In follow mode the arm tracks the position commands of `write()` and the gripper is streamed.
+        self._following = False
+        self._gripper: _GripperStreamer | None = None
+        # Guards CAN sends: the control loop and the gripper thread both send.
+        self._can_lock = threading.Lock()
+        # Held for a whole blocking move, and briefly by every `write()`. A move can run on another thread
+        # (see the follower's home key), and the control loop keeps calling `write()`: it must not switch
+        # the arm back to follow mode in the middle of the move, so `write()` skips while this is held.
+        self._move_lock = threading.Lock()
 
     @property
     def is_connected(self) -> bool:
         return self._is_connected
-
-    @property
-    def is_calibrated(self) -> bool:
-        return self._is_calibrated
 
     @property
     def motor_names(self) -> list[str]:
@@ -85,169 +261,199 @@ class PiperMotorsBus:
     def motor_indices(self) -> list[int]:
         return [idx for idx, _ in self.motors.values()]
 
-    def probe_arm_enabled_state(
-            self,
-            settle_seconds=0.3,
-            sample_count=5,
-            sample_interval=0.05,
-    ):
-        """Probe arm enabled state via multiple samples."""
-        time.sleep(settle_seconds)
-        enabled_samples = []
+    @property
+    def _iface(self) -> piper_interface.PiperInterface:
+        if self.arm is None:
+            raise DeviceNotConnectedError(f"{self.__class__.__name__} is not connected.")
+        return self.arm
+
+    @property
+    @check_if_not_connected
+    def joint_limits(self) -> dict[str, list[float]]:
+        """``{"min": [...], "max": [...]}`` in rad, from ``piper_control``."""
+        return self._iface.joint_limits
+
+    @property
+    @check_if_not_connected
+    def gripper_angle_max(self) -> float:
+        """Gripper stroke in m."""
+        return float(self._iface.gripper_angle_max)
+
+    @staticmethod
+    def _probe_enabled(
+        check: Callable[[], bool],
+        label: str,
+        settle_s: float = 0.3,
+        sample_count: int = 5,
+        sample_interval_s: float = 0.05,
+    ) -> bool:
+        """Sample an enabled flag several times: a single read can be wrong right after the connection."""
+        time.sleep(settle_s)
+        samples = []
         for _ in range(sample_count):
-            enabled_samples.append(self.robot.is_arm_enabled())
-            time.sleep(sample_interval)
+            samples.append(bool(check()))
+            time.sleep(sample_interval_s)
+        enabled = any(samples)
+        logger.info("Piper %s %s (samples=%s)", label, "enabled" if enabled else "disabled", samples)
+        return enabled
 
-        is_enabled = any(enabled_samples)
-        if is_enabled:
-            print(f"arm appears enabled (samples={enabled_samples}), skip reset_arm.")
-        else:
-            print(f"arm appears disabled (samples={enabled_samples}).")
-
-        return is_enabled
-
-    def probe_gripper_enabled_state(
-            self,
-            settle_seconds=0.3,
-            sample_count=5,
-            sample_interval=0.05,
-    ):
-        """Probe gripper enabled state via multiple samples."""
-        time.sleep(settle_seconds)
-        enabled_samples = []
-        for _ in range(sample_count):
-            enabled_samples.append(self.robot.is_gripper_enabled())
-            time.sleep(sample_interval)
-
-        is_enabled = any(enabled_samples)
-        if is_enabled:
-            print(f"gripper appears enabled (samples={enabled_samples}), skip enable_gripper.")
-        else:
-            print(f"gripper appears disabled (samples={enabled_samples}).")
-
-        return is_enabled
-
-    def builtin_control_move(
-            self,
-            reach_position=None,
-            safe_speed=JOINT_SAFE_SPEED,
-            threshold=MOVE_THRESHOLD,
-            timeout=MOVE_TIMEOUT_SECONDS,
-    ):
-        """Blocking move to a fixed position using BuiltinJointPositionController."""
-        with piper_control.BuiltinJointPositionController(
-                self.robot,
-                rest_position=None,
-        ) as controller:
-            self.robot.set_arm_mode(speed=safe_speed)
-            print(f"moving to position: {reach_position}")
-            success = controller.move_to_position(
-                reach_position,
-                threshold=threshold,
-                timeout=timeout,
-            )
-            print(f"reached target: {success}")
-
-    def safe_shutdown(self):
-        """Move to safe position then disable arm and gripper."""
-        self.builtin_control_move(reach_position=SAFE_DISABLE_POSITION)
-
-        time.sleep(1)
-        self.robot.disable_gripper()
-        self.robot.disable_arm()
-
-    def _ensure_robot(self) -> None:
-        """Lazily create PiperInterface: discover CAN ports and connect."""
-        if self.robot is not None:
+    def _ensure_arm(self) -> None:
+        """Discover the CAN port and create the ``PiperInterface``, once."""
+        if self.arm is not None:
             return
         ports = connect_can()
-        port = self._config_port if self._config_port else ports[0]
+        port = self.config.port or ports[0]
         if port not in ports:
-            raise ValueError(
-                f"Configured port '{port}' not found in active CAN ports: {ports}"
+            raise ValueError(f"Configured port '{port}' not found in active CAN ports: {ports}")
+        self.arm = piper_interface.PiperInterface(can_port=port)
+        logger.info("PiperInterface created on port: %s", port)
+
+    @check_if_already_connected
+    def connect(self) -> None:
+        """Open the CAN port and enable the arm and the gripper, unless they already are."""
+        self._ensure_arm()
+        arm = self._iface
+
+        if not self._probe_enabled(arm.is_arm_enabled, "arm"):
+            logger.info("Resetting the Piper arm")
+            piper_init.reset_arm(
+                arm,
+                arm_controller=piper_interface.ArmController.POSITION_VELOCITY,
+                move_mode=piper_interface.MoveMode.JOINT,
             )
-        self.robot = piper_interface.PiperInterface(can_port=port)
-        print(f"PiperInterface created on port: {port}")
+        if not self._probe_enabled(arm.is_gripper_enabled, "gripper"):
+            logger.info("Resetting the Piper gripper")
+            piper_init.reset_gripper(arm)
 
-    def connect(self, enable: bool) -> None:
-        """Enable or disable the arm.
+        logger.debug("Piper status:\n%s", arm.format_status())
+        self._is_connected = True
 
-        Args:
-            enable: True to enable (start controller), False to disable (shutdown).
-        """
-        if enable:
-            self._ensure_robot()
-            is_arm_enabled = self.probe_arm_enabled_state()
-            if not is_arm_enabled:
-                print("resetting arm")
-                piper_init.reset_arm(
-                    self.robot,
-                    arm_controller=piper_interface.ArmController.POSITION_VELOCITY,
-                    move_mode=piper_interface.MoveMode.JOINT,
-                )
-                is_arm_enabled = True
+    def _leave_follow_mode(self) -> None:
+        if self._gripper is not None:
+            self._gripper.stop()
+            self._gripper = None
+        self._following = False
 
-            is_gripper_enabled = self.probe_gripper_enabled_state()
-            if not is_gripper_enabled:
-                print("resetting gripper")
-                piper_init.reset_gripper(self.robot)
-                is_gripper_enabled = True
+    @check_if_not_connected
+    def move_to(self, position: Sequence[float], speed: int | None = None) -> bool:
+        """Blocking, speed-limited move to joint ``position`` (rad), with the built-in controller.
 
-            print(f"arm enabled: {is_arm_enabled}")
-            print(f"current joints: {self.robot.get_joint_positions()}")
-            print(f"gripper enabled: {is_gripper_enabled}")
-            print(f"current gripper state: {self.robot.get_gripper_state()}")
-
-            self.robot.show_status()
-            self._is_connected = True
-        else:
-            self.safe_shutdown()
-            self._is_connected = False
-
-    def set_calibration(self):
-        return
-
-    def revert_calibration(self):
-        return
-
-    def apply_calibration(self) -> None:
-        """Move to init (zero) position."""
-        self.builtin_control_move(reach_position=INIT_JOINT_POSITION)
-        self._is_calibrated = True
-
-    def apply_calibration_master(self) -> None:
-        """Move master arm to init (zero) position."""
-        self.builtin_control_move(reach_position=INIT_JOINT_POSITION)
-        self._is_calibrated = True
-
-    def read(self) -> dict[str, float]:
-        """Read current joint positions and gripper state.
+        That controller replaces the follow mode, so the first :meth:`write` after it switches back. It is
+        safe to call from another thread than the one that calls :meth:`write`: those calls are skipped
+        until the move is over. Moves run one at a time.
 
         Returns:
-            dict with keys joint_1..joint_6 and gripper, values in rad.
-            piper_control handles unit conversion internally.
+            Whether every joint got within ``move_threshold`` before ``move_timeout_s``.
         """
-        joints = self.robot.get_joint_positions()
-        gripper_pos, _ = self.robot.get_gripper_state()
-        return {
-            "joint_1": joints[0],
-            "joint_2": joints[1],
-            "joint_3": joints[2],
-            "joint_4": joints[3],
-            "joint_5": joints[4],
-            "joint_6": joints[5],
-            "gripper": gripper_pos,
-        }
+        arm = self._iface
+        speed = self.config.reset_speed if speed is None else speed
+        target = [float(x) for x in position]
 
-    def write(self, target_joints: list[float]) -> None:
-        """Send joint position command.
+        with self._move_lock:
+            self._leave_follow_mode()
+            PIPER_MOTION.begin()
+            try:
+                with piper_control.BuiltinJointPositionController(arm, rest_position=None) as controller:
+                    arm.set_arm_mode(speed=speed)
+                    logger.info("Moving the Piper to %s at %d%% speed", target, speed)
+                    reached = bool(
+                        controller.move_to_position(
+                            target, threshold=self.config.move_threshold, timeout=self.config.move_timeout_s
+                        )
+                    )
+            finally:
+                PIPER_MOTION.end()
+        if not reached:
+            logger.warning("The Piper did not reach %s within %.1fs", target, self.config.move_timeout_s)
+        return reached
 
-        Args:
-            target_joints: list of 7 floats [j1..j6, gripper], in rad.
+    def go_home(self) -> bool:
+        """Blocking move to ``init_position``."""
+        return self.move_to(self.config.init_position)
+
+    @check_if_not_connected
+    def begin_follow(self) -> None:
+        """Switch the arm to position-velocity control and start streaming the gripper.
+
+        Without it, joint commands are ignored or limited to the speed of the last blocking move.
+        :meth:`write` calls it when needed.
         """
-        q = [float(x) for x in target_joints[:6]]
+        with self._move_lock:
+            self._begin_follow_locked()
 
-        gripper_pos = float(target_joints[6])
+    def _begin_follow_locked(self) -> None:
+        """:meth:`begin_follow`, for a caller that holds ``_move_lock``."""
+        if self._following:
+            return
+        arm = self._iface
+        arm.set_arm_mode(
+            speed=self.config.follow_speed,
+            arm_controller=piper_interface.ArmController.POSITION_VELOCITY,
+            move_mode=piper_interface.MoveMode.JOINT,
+        )
+        self._gripper = _GripperStreamer(
+            arm,
+            self._can_lock,
+            effort=self.config.gripper_effort,
+            max_speed=self.config.max_gripper_speed,
+            hz=self.config.gripper_stream_hz,
+        )
+        self._following = True
 
-        self.robot.command_joint_positions(q)
-        self.robot.command_gripper(position=gripper_pos, effort=GRIPPER_EFFORT_NOW)
+    @check_if_not_connected
+    def read(self) -> dict[str, float]:
+        """Measured joint positions (rad) and gripper opening (m), keyed by motor name."""
+        arm = self._iface
+        joints = arm.get_joint_positions()
+        gripper_pos, _effort = arm.get_gripper_state()
+        values = [*joints[:NUM_JOINTS], gripper_pos]
+        return dict(zip(self.motor_names, (float(v) for v in values), strict=True))
+
+    @check_if_not_connected
+    def write(self, target: Sequence[float]) -> bool:
+        """Command ``[joint_1..joint_6 (rad), gripper (m)]`` for this control frame.
+
+        Joints are sent at once. The gripper only gets a new target: its thread moves it there.
+
+        Returns:
+            Whether the command was sent: ``False`` while a blocking move runs, which owns the arm.
+        """
+        if len(target) != NUM_JOINTS + 1:
+            raise ValueError(f"Expected {NUM_JOINTS + 1} values (joints + gripper), got {len(target)}.")
+        values = [float(x) for x in target]
+        if not all(math.isfinite(v) for v in values):
+            raise ValueError(f"Refusing to send a non-finite Piper command: {values}")
+
+        if not self._move_lock.acquire(blocking=False):
+            return False
+        try:
+            self._begin_follow_locked()
+            gripper = self._gripper
+            if gripper is None:  # _begin_follow_locked() just created it
+                raise RuntimeError("The Piper gripper stream is not running.")
+
+            with self._can_lock:
+                self._iface.command_joint_positions(values[:NUM_JOINTS])
+            gripper.set_target(values[NUM_JOINTS])
+        finally:
+            self._move_lock.release()
+        return True
+
+    @check_if_not_connected
+    def disconnect(self) -> None:
+        """Park at ``safe_position``, then disable the gripper and the arm.
+
+        The arm and the gripper are disabled even if parking fails or is interrupted (Ctrl+C), so
+        a failed park never leaves them enabled.
+        """
+        arm = self._iface
+        try:
+            self.move_to(self.config.safe_position)
+            time.sleep(self.config.disable_settle_s)
+        finally:
+            try:
+                arm.disable_gripper()
+                arm.disable_arm()
+                logger.info("Piper arm and gripper disabled")
+            finally:
+                self._is_connected = False

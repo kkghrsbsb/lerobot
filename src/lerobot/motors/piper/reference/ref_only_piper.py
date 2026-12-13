@@ -3,7 +3,6 @@
 
 import time
 from dataclasses import dataclass
-from typing import Dict
 
 from piper_sdk import C_PiperInterface_V2
 
@@ -131,7 +130,7 @@ class PiperMotorsBus:
         self.piper.JointCtrl(joint_0, joint_1, joint_2, joint_3, joint_4, joint_5)
         self.piper.GripperCtrl(abs(gripper_range), 1000, 0x01, 0)  # 单位 0.001°
 
-    def read(self) -> Dict:
+    def read(self) -> dict:
         """
         - 机械臂关节消息,单位0.001度
         - 机械臂夹爪消息

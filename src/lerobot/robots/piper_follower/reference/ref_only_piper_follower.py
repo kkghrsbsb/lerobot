@@ -2,6 +2,7 @@
 
 # Reference only - originally from https://github.com/Kane1440/lerobot_piper2/blob/main/src/lerobot/robots/piper_follower/piper_follower.py
 # Do not import or use directly in this project
+# mypy: ignore-errors
 
 import logging
 import time
@@ -10,7 +11,7 @@ from typing import Any
 
 from lerobot.cameras.utils import make_cameras_from_configs
 from lerobot.errors import DeviceAlreadyConnectedError, DeviceNotConnectedError
-from lerobot.motors.piper.piper import PiperMotorsBus, PiperMotorsBusConfig
+from lerobot.motors.piper.reference.ref_only_piper import PiperMotorsBus, PiperMotorsBusConfig
 
 from ..robot import Robot
 from .config_piper_follower import PIPERFollowerConfig
@@ -43,7 +44,7 @@ class PIPERFollower(Robot):
                 },
             )
         )
-        self.logs = {}
+        self.logs: dict[str, Any] = {}
         self._is_connected = False
         self._is_calibrated = False
         self.cameras = make_cameras_from_configs(config.cameras)
