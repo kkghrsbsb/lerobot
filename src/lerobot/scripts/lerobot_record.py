@@ -131,6 +131,7 @@ from lerobot.robots import (  # noqa: F401
     make_robot_from_config,
     omx_follower,
     openarm_follower,
+    piper_follower,
     rebot_b601_follower,
     sim_robot,
     so_follower,
@@ -156,6 +157,7 @@ from lerobot.teleoperators import (  # noqa: F401
     openarm_mini,
     rebot_102_leader,
     so_leader,
+    uarm_leader,
     unitree_g1,
 )
 from lerobot.utils.constants import ACTION, OBS_STR

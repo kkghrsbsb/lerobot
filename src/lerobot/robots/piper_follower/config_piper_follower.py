@@ -52,7 +52,8 @@ class PIPERFollowerConfig(RobotConfig):
     # Home the arm in `connect()`. Recording starts from a known pose, and a leader device aligns to it.
     go_home_on_connect: bool = True
 
-    # Arm speed (% of max) when homing / parking, and when following per-frame commands.
+    # Arm speed, in percent of the maximum, when homing / parking and when following per-frame commands.
+    # (No percent sign here: draccus shows these comments in `--help`, where argparse chokes on it.)
     reset_speed: int = 10
     follow_speed: int = 80
     # Cap on how fast the commanded joint positions may change (rad/s). Commands further from the last
