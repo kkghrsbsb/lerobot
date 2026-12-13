@@ -62,6 +62,7 @@ class PIPERFollower(Robot):
                 port=config.port,
                 init_position=tuple(config.init_position),
                 safe_position=tuple(config.safe_position),
+                home_gripper=config.home_gripper,
                 reset_speed=config.reset_speed,
                 follow_speed=config.follow_speed,
                 gripper_effort=config.gripper_effort,

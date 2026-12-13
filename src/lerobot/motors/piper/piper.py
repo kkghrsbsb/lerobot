@@ -133,6 +133,8 @@ class PiperMotorsBusConfig:
     # Joint positions (rad) that `go_home()` moves to, and that the arm parks at before it is disabled.
     init_position: tuple[float, ...] = (-1.5708, 0.0, 0.0, 0.0, 0.0, 0.0)
     safe_position: tuple[float, ...] = (-1.5708, 0.0, 0.0, 0.02, 0.5, 0.0)
+    # Gripper opening (m) that `go_home()` closes the gripper to, while the joints move. None leaves it as is.
+    home_gripper: float | None = 0.0
     # Built-in controller speed (% of max) for homing and parking.
     reset_speed: int = 10
     # Arm speed (% of max) while following per-frame position commands.
@@ -153,6 +155,8 @@ class PiperMotorsBusConfig:
     def __post_init__(self) -> None:
         if len(self.motors) != NUM_JOINTS + 1:
             raise ValueError(f"Expected {NUM_JOINTS} joints and a gripper, got {len(self.motors)} motors.")
+        if self.home_gripper is not None and self.home_gripper < 0:
+            raise ValueError("`home_gripper` must be 0 or more, or None.")
         for name in ("init_position", "safe_position"):
             if len(getattr(self, name)) != NUM_JOINTS:
                 raise ValueError(f"`{name}` must have {NUM_JOINTS} joint positions.")
@@ -192,6 +196,15 @@ class _GripperStreamer:
         if self._error is not None:
             raise RuntimeError("The Piper gripper streaming thread stopped.") from self._error
         self._target = position
+
+    def wait_until_reached(self, timeout: float) -> bool:
+        """Wait until the commanded value is the target. Returns whether it is, within ``timeout`` s."""
+        deadline = time.perf_counter() + timeout
+        while self._error is None and self._target is not None and abs(self._target - self._cur) > 1e-9:
+            if time.perf_counter() >= deadline:
+                return False
+            time.sleep(self._period)
+        return self._error is None
 
     def _run(self) -> None:
         next_tick = time.perf_counter()
@@ -328,6 +341,15 @@ class PiperMotorsBus:
         logger.debug("Piper status:\n%s", arm.format_status())
         self._is_connected = True
 
+    def _new_gripper_streamer(self) -> _GripperStreamer:
+        return _GripperStreamer(
+            self._iface,
+            self._can_lock,
+            effort=self.config.gripper_effort,
+            max_speed=self.config.max_gripper_speed,
+            hz=self.config.gripper_stream_hz,
+        )
+
     def _leave_follow_mode(self) -> None:
         if self._gripper is not None:
             self._gripper.stop()
@@ -335,15 +357,21 @@ class PiperMotorsBus:
         self._following = False
 
     @check_if_not_connected
-    def move_to(self, position: Sequence[float], speed: int | None = None) -> bool:
+    def move_to(
+        self, position: Sequence[float], speed: int | None = None, gripper: float | None = None
+    ) -> bool:
         """Blocking, speed-limited move to joint ``position`` (rad), with the built-in controller.
 
         That controller replaces the follow mode, so the first :meth:`write` after it switches back. It is
         safe to call from another thread than the one that calls :meth:`write`: those calls are skipped
         until the move is over. Moves run one at a time.
 
+        With ``gripper`` (m), the gripper moves to that opening meanwhile, at ``max_gripper_speed``, and
+        the call also waits for it. The built-in controller leaves the gripper alone.
+
         Returns:
-            Whether every joint got within ``move_threshold`` before ``move_timeout_s``.
+            Whether every joint got within ``move_threshold`` before ``move_timeout_s``. The gripper is
+            not part of it: it has no target it must be within.
         """
         arm = self._iface
         speed = self.config.reset_speed if speed is None else speed
@@ -352,7 +380,11 @@ class PiperMotorsBus:
         with self._move_lock:
             self._leave_follow_mode()
             PIPER_MOTION.begin()
+            streamer: _GripperStreamer | None = None
             try:
+                if gripper is not None:
+                    streamer = self._new_gripper_streamer()
+                    streamer.set_target(float(gripper))
                 with piper_control.BuiltinJointPositionController(arm, rest_position=None) as controller:
                     arm.set_arm_mode(speed=speed)
                     logger.info("Moving the Piper to %s at %d%% speed", target, speed)
@@ -361,15 +393,19 @@ class PiperMotorsBus:
                             target, threshold=self.config.move_threshold, timeout=self.config.move_timeout_s
                         )
                     )
+                if streamer is not None and not streamer.wait_until_reached(self.config.move_timeout_s):
+                    logger.warning("The Piper gripper did not get its command to %s m", gripper)
             finally:
+                if streamer is not None:
+                    streamer.stop()
                 PIPER_MOTION.end()
         if not reached:
             logger.warning("The Piper did not reach %s within %.1fs", target, self.config.move_timeout_s)
         return reached
 
     def go_home(self) -> bool:
-        """Blocking move to ``init_position``."""
-        return self.move_to(self.config.init_position)
+        """Blocking move to ``init_position``, closing the gripper to ``home_gripper`` at the same time."""
+        return self.move_to(self.config.init_position, gripper=self.config.home_gripper)
 
     @check_if_not_connected
     def begin_follow(self) -> None:
@@ -391,13 +427,7 @@ class PiperMotorsBus:
             arm_controller=piper_interface.ArmController.POSITION_VELOCITY,
             move_mode=piper_interface.MoveMode.JOINT,
         )
-        self._gripper = _GripperStreamer(
-            arm,
-            self._can_lock,
-            effort=self.config.gripper_effort,
-            max_speed=self.config.max_gripper_speed,
-            hz=self.config.gripper_stream_hz,
-        )
+        self._gripper = self._new_gripper_streamer()
         self._following = True
 
     @check_if_not_connected

@@ -51,6 +51,8 @@ class PIPERFollowerConfig(RobotConfig):
     safe_position: list[float] = field(default_factory=lambda: [-1.5708, 0.0, 0.0, 0.02, 0.5, 0.0])
     # Home the arm in `connect()`. Recording starts from a known pose, and a leader device aligns to it.
     go_home_on_connect: bool = True
+    # Gripper opening (m) that homing closes the gripper to, while the joints move. None leaves it as is.
+    home_gripper: float | None = 0.0
 
     # Arm speed, in percent of the maximum, when homing / parking and when following per-frame commands.
     # (No percent sign here: draccus shows these comments in `--help`, where argparse chokes on it.)
@@ -77,5 +79,7 @@ class PIPERFollowerConfig(RobotConfig):
         for name in ("init_position", "safe_position"):
             if len(getattr(self, name)) != NUM_JOINTS:
                 raise ValueError(f"`{name}` must have {NUM_JOINTS} joint positions.")
+        if self.home_gripper is not None and self.home_gripper < 0:
+            raise ValueError("`home_gripper` must be 0 or more, or None.")
         if self.max_joint_speed <= 0:
             raise ValueError("`max_joint_speed` must be positive.")
