@@ -15,12 +15,14 @@
 # limitations under the License.
 
 from dataclasses import dataclass, field
+from pathlib import Path
 
 from lerobot.cameras import CameraConfig
 from lerobot.cameras.opencv import OpenCVCameraConfig
 from lerobot.motors.piper.piper import NUM_JOINTS
 
 from ..config import RobotConfig
+from .config_dabai_camera import DabaiCameraConfig
 
 
 @RobotConfig.register_subclass("piper_follower")
@@ -29,16 +31,24 @@ class PIPERFollowerConfig(RobotConfig):
     # CAN port name, e.g. "can0". None = the first active CAN port.
     port: str | None = None
 
+    # The keys name the dataset features (observation.images.<key>).
+    # "dabai": the Orbbec DaBai DC1 on the wrist, read through the Orbbec SDK (the first one found, which is
+    # the only one; `serial_number` picks one of several).
+    # "emeet": the EMEET SmartCam C960, by its stable /dev/v4l/by-id path (built from the camera's USB
+    # vendor, product and serial number, not from its position among the /dev/video* nodes, which change
+    # with the plug order), so it is the same on every machine this very camera is plugged into.
+    # `index0` is its video node: `index1` is the metadata node of the same camera.
     cameras: dict[str, CameraConfig] = field(
         default_factory=lambda: {
-            "cam2": OpenCVCameraConfig(
-                index_or_path=2,
+            "dabai": DabaiCameraConfig(
                 fps=30,
                 width=640,
                 height=480,
             ),
-            "cam4": OpenCVCameraConfig(
-                index_or_path=4,
+            "emeet": OpenCVCameraConfig(
+                index_or_path=Path(
+                    "/dev/v4l/by-id/usb-EMEET_EMEET_SmartCam_C960_A260920000610294-video-index0"
+                ),
                 fps=30,
                 width=640,
                 height=480,
